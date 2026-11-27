@@ -69,15 +69,15 @@ window.PDCall = (() => {
     return {
       unlock,
       stop() { clearInterval(timer); timer = null; if (navigator.vibrate) try { navigator.vibrate(0); } catch { /* нет */ } },
-      // Входящий: короткая мелодия раз в 2,5 секунды + вибрация.
+      // Входящий: мелодия раз в 2 секунды + вибрация. Громко (v2.6.2): тихую не слышно из кармана.
       ring() {
         this.stop();
         const play = () => {
-          [[659, 0], [784, 0.18], [988, 0.36], [784, 0.54]].forEach(([f, s]) => beep(f, s, 0.16, 0.1));
+          [[659, 0], [784, 0.18], [988, 0.36], [784, 0.54], [988, 0.72], [1319, 0.9]].forEach(([f, s]) => beep(f, s, 0.16, 0.45));
           if (navigator.vibrate) try { navigator.vibrate([400, 200, 400]); } catch { /* нет */ }
         };
         play();
-        timer = setInterval(play, 2500);
+        timer = setInterval(play, 2000);
       },
       // Исходящий: длинный гудок раз в 4 секунды, как в телефоне.
       back() {
@@ -495,7 +495,16 @@ window.PDCall = (() => {
     showIncoming(call);
   }
 
+  // Уведомления «Входящий звонок» больше не нужны — убираем их с экрана (и из шторки).
+  function clearCallNotes(id) {
+    try {
+      navigator.serviceWorker.ready.then((reg) => reg.getNotifications({ tag: `call-${id}` }))
+        .then((list) => list.forEach((n) => n.close())).catch(() => {});
+    } catch { /* без service worker */ }
+  }
+
   async function accept(call) {
+    clearCallNotes(call.id);
     tones.stop();
     tones.unlock();
     const room = opts.room();
@@ -542,6 +551,7 @@ window.PDCall = (() => {
   }
 
   function decline(call) {
+    clearCallNotes(call.id);
     api(opts.role, `/api/calls/${call.id}/end`, jsonBody({ reason: "decline" })).catch(() => {});
     cleanup();
     close(false);

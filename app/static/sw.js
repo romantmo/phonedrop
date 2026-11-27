@@ -61,8 +61,13 @@ self.addEventListener("push", (event) => {
   } catch {
     data = {};
   }
-  const show = (extra = {}) =>
-    self.registration.showNotification(data.title || "PhoneDrop", {
+  // Звонок повторяется каждые 5 секунд: прежнее уведомление убираем, чтобы в шторке не копилась
+  // пачка одинаковых, а новое снова звенело (на iPhone это единственный способ «звонить»).
+  const show = async (extra = {}) => {
+    if (String(data.tag || "").startsWith("call-")) {
+      try { (await self.registration.getNotifications({ tag: data.tag })).forEach((n) => n.close()); } catch { /* не важно */ }
+    }
+    return self.registration.showNotification(data.title || "PhoneDrop", {
       body: data.body || "Новое сообщение",
       tag: data.tag || "phonedrop",
       renotify: true,  // новое сообщение в том же чате снова звенит, а не тихо заменяет старое
@@ -73,6 +78,7 @@ self.addEventListener("push", (event) => {
       requireInteraction: !!data.ring,  // входящий звонок висит, пока не нажмёшь
       ...extra,
     });
+  };
   event.waitUntil(
     (async () => {
       const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });

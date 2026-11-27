@@ -347,7 +347,7 @@ class Settings:
     turn_host: str = field(default_factory=lambda: os.getenv("TURN_HOST", ""))
     turn_port: int = field(default_factory=lambda: _env_int("TURN_PORT", 3478))
     call_ring_sec: float = field(default_factory=lambda: _env_int("CALL_RING_SEC", 45))
-    call_rering_sec: float = field(default_factory=lambda: _env_int("CALL_RERING_SEC", 10))
+    call_rering_sec: float = field(default_factory=lambda: _env_int("CALL_RERING_SEC", 5))  # v2.6.2: iPhone звенит только уведомлениями — чаще
     # Инструменты сисадмина (v2.3). Внутренние адреса проверять нельзя; 1 — только для автотестов.
     net_allow_private: bool = field(default_factory=lambda: os.getenv("NET_ALLOW_PRIVATE", "") == "1")
     # v2.4: VirusTotal (ключ только в .env, бесплатный — для личного использования) и антивирус ClamAV.
@@ -3361,7 +3361,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             push_call(call, missed=True)
 
     async def ring_timeout(cid: str) -> None:
-        """Пока не ответили — каждые 10 секунд повторяем уведомление (телефон снова звенит),
+        """Пока не ответили — каждые 5 секунд повторяем уведомление (телефон снова звенит),
         через 45 секунд звонок становится пропущенным."""
         waited = 0.0
         step = settings.call_rering_sec
