@@ -280,6 +280,15 @@ CREATE TABLE IF NOT EXISTS secrets (
     opened  REAL
 );
 CREATE INDEX IF NOT EXISTS secrets_by_owner ON secrets(owner);
+-- v2.6: человек с СВОИМ аккаунтом вошёл в чужой чат по коду (например, жена в чат мужа).
+-- Тогда уведомления и звонки этого чата приходят и на его аккаунт — иначе iPhone молчит:
+-- подписка на push у него записана на аккаунт, а не на «собеседника».
+-- Связь появляется, только когда ОДИН И ТОТ ЖЕ браузер предъявил оба ключа.
+CREATE TABLE IF NOT EXISTS guest_links (
+    guest_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    created    REAL NOT NULL
+);
 """
 
 
@@ -915,9 +924,29 @@ class Store:
                 raise PushGone() from exc
             raise
 
+    def link_guest(self, guest_hash: str, account_id: str) -> None:
+        if not self.one("SELECT 1 FROM guest_links WHERE guest_hash=? AND account_id=?", guest_hash, account_id):
+            self.run("INSERT OR REPLACE INTO guest_links (guest_hash, account_id, created) VALUES (?,?,?)",
+                     guest_hash, account_id, time.time())
+
+    def linked_account(self, owner: str) -> str | None:
+        """Аккаунт, на который ещё приходят уведомления собеседника «guest:…» (см. guest_links)."""
+        if not owner.startswith("guest:"):
+            return None
+        row = self.one("SELECT account_id FROM guest_links WHERE guest_hash=?", owner[6:])
+        return row["account_id"] if row else None
+
+    def push_subs_of(self, owner: str) -> list[sqlite3.Row]:
+        owners = [owner] + ([f"acc:{a}"] if (a := self.linked_account(owner)) else [])
+        subs = {}
+        for o in owners:
+            for sub in self.q("SELECT * FROM push_subs WHERE owner=?", o):
+                subs.setdefault(sub["endpoint"], sub)
+        return list(subs.values())
+
     def push(self, owner: str, payload: dict, ttl: int = DAY) -> None:
         """ttl — сколько секунд push может ждать доставки (звонок через минуту уже не нужен)."""
-        for sub in self.q("SELECT * FROM push_subs WHERE owner=?", owner):
+        for sub in self.push_subs_of(owner):
             task = asyncio.create_task(self._push_one(sub, payload, ttl))
             self.push_tasks.add(task)
             task.add_done_callback(self.push_tasks.discard)
@@ -2332,6 +2361,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Чаты, куда этот же браузер вошёл по чужому коду, — в том же списке.
         if g := guest_key(request):
             rooms += [room_guest_summary(r) for r in store.q("SELECT * FROM rooms WHERE guest_hash=?", g)]
+            if role == "phone" and (acc := phone_account(request.cookies)):
+                store.link_guest(g, acc["id"])  # тот же телефон — звонки этих чатов и на аккаунт
         rooms.sort(key=lambda r: r["last_activity"], reverse=True)
         return {"rooms": rooms, "idle_days": settings.room_idle_days, "file_ttl_hours": settings.transfer_ttl_hours}
 
@@ -2956,6 +2987,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not (isinstance(endpoint, str) and endpoint.startswith("https://") and len(endpoint) < 1024
                 and isinstance(p256dh, str) and len(p256dh) < 200 and isinstance(auth, str) and len(auth) < 100):
             raise HTTPException(400, "Неверная подписка")
+        if owner.startswith("acc:") and (g := guest_key(request)):
+            store.link_guest(g, owner[4:])
         store.run("DELETE FROM push_subs WHERE endpoint=?", endpoint)
         store.run("INSERT INTO push_subs (endpoint, owner, p256dh, auth, created, lang) VALUES (?,?,?,?,?,?)",
                   endpoint, owner, p256dh, auth, time.time(), lang_of(request))
@@ -3284,6 +3317,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await store.to_room(room["id"], message, side=side)
         if side == "owner":  # создатель может быть в списке чатов, а не в самом чате
             await store.send_ws(store.phone_sockets.get(room["account_id"], set()), message)
+        elif room["guest_hash"] and (acc := store.linked_account(f"guest:{room['guest_hash']}")):
+            await store.send_ws(store.phone_sockets.get(acc, set()), message)  # собеседник со своим аккаунтом
 
     def push_call(call: dict, missed: bool) -> None:
         name, url = call_peer(call, call["callee"])
@@ -3304,13 +3339,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             owners = [f"acc:{room['account_id']}"] + [f"dev:{d['id']}" for d in store.q(
                 "SELECT id FROM devices WHERE account_id=? AND mode='remember'", room["account_id"])]
         else:
-            owners = [f"guest:{room['guest_hash']}"] if room["guest_hash"] else []
+            return len(store.push_subs_of(f"guest:{room['guest_hash']}")) if room["guest_hash"] else 0
         return sum(store.one("SELECT COUNT(*) AS n FROM push_subs WHERE owner=?", o)["n"] for o in owners)
 
     def callee_online(room: sqlite3.Row, side: str) -> int:
         n = sum(1 for who in store.room_sockets.get(room["id"], {}).values() if who == side)
         if side == "owner":
             n += len(store.phone_sockets.get(room["account_id"], set()))
+        elif room["guest_hash"] and (acc := store.linked_account(f"guest:{room['guest_hash']}")):
+            n += len(store.phone_sockets.get(acc, set()))
         return n
 
     async def end_call(cid: str, reason: str, by: str | None = None) -> None:

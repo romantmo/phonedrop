@@ -187,3 +187,51 @@ def test_push_error_is_logged_with_status_and_host(client, pc, phone, capsys):
     client.portal.call(store(client).flush_push)
     out = capsys.readouterr().out
     assert "push error: Rejected 403 push.example" in out and "secret" not in out
+
+
+def test_guest_with_own_account_gets_calls_on_account(client, pc, phone):
+    """v2.6: жена со СВОИМ аккаунтом вошла по коду в чат мужа. Её iPhone подписан на push как аккаунт —
+    звонок и сообщения этого чата должны приходить и туда, и в открытый список чатов (WebSocket)."""
+    pair(pc, phone)
+    rid, code = new_room(phone, title="Ира", owner_name="Роман")
+    owner = as_room(phone)
+    ira_pc, ira = Device(client, "pc"), Device(client, "phone")
+    pair(ira_pc, ira)
+    ira_room = as_room(ira)                       # тот же iPhone, страница чата
+    assert ira_room.post("/api/get/code", json={"code": code}).status_code == 200
+    ira.cookies = ira_room.cookies
+    sub = {"endpoint": "https://push.example/ira", "keys": {"p256dh": "a" * 87, "auth": "b" * 22}}
+    assert ira.post("/api/push/subscribe", json=sub).status_code == 200   # приложение на экране «Домой»
+    titles = [r["title"] for r in ira.get("/api/rooms").json()["rooms"]]
+    assert "Роман" in titles
+    with ira.ws() as iws:
+        cid = owner.post("/api/calls", json={"chat_id": rid, "sdp": SDP}).json()["call"]["id"]
+        ring = wait_for(iws, "call_ring")["call"]   # открыт список чатов — появляется экран звонка
+        assert ring["id"] == cid and ring["incoming"] is True and ring["url"] == f"/room/{rid}"
+        assert owner.post(f"/api/calls/{cid}/end", json={"reason": "hangup"}).status_code == 200
+        assert wait_for(iws, "call_end")["reason"] == "cancel"
+    client.portal.call(store(client).flush_push)
+    sent = [json.loads(d)["title"] for e, d in client.pusher.sent if e == sub["endpoint"]]
+    assert sent == ["📞 Входящий звонок", "📞 Пропущенный звонок"]
+    # обычное сообщение мужа тоже приходит уведомлением
+    client.pusher.sent.clear()
+    assert owner.post(f"/api/rooms/{rid}/messages", json={"text": "Привет"}).status_code == 200
+    client.portal.call(store(client).flush_push)
+    assert any(e == sub["endpoint"] for e, _ in client.pusher.sent)
+
+
+def test_guest_link_needs_both_keys_in_one_browser(client, pc, phone):
+    """Чужой аккаунт не может «привязать» себе чужой чат: нужен ключ собеседника этого чата."""
+    pair(pc, phone)
+    rid, code = new_room(phone)
+    guest = join(client, code)
+    other_pc, other = Device(client, "pc"), Device(client, "phone")
+    pair(other_pc, other)
+    sub = {"endpoint": "https://push.example/other", "keys": {"p256dh": "a" * 87, "auth": "b" * 22}}
+    assert other.post("/api/push/subscribe", json=sub).status_code == 200
+    other.get("/api/rooms")
+    assert store(client).q("SELECT * FROM guest_links") == []
+    as_room(phone).post("/api/calls", json={"chat_id": rid, "sdp": SDP})
+    client.portal.call(store(client).flush_push)
+    assert not [e for e, _ in client.pusher.sent if e == sub["endpoint"]]
+    assert guest  # собеседник остался собой
