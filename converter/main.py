@@ -96,7 +96,20 @@ def _run(op: str, inputs: list[tuple[Path, str]], form: dict, out_dir: Path) -> 
     if op in ("pdf-thumbs", "pdf-pages", "pdf-protect", "pdf-unprotect") and len(inputs) != 1:
         raise ops.ConvertError("Нужен ровно один PDF")
     if op == "pdf-thumbs":
-        return ops.pdf_thumbs(paths[0], out_dir)
+        # для «Заполнить» страницы нужны крупнее — чтобы было удобно попадать пальцем
+        return ops.pdf_thumbs(paths[0], out_dir, 1400 if form.get("size") == "large" else 480)
+    if op == "pdf-fields":
+        if len(inputs) != 1:
+            raise ops.ConvertError("Нужен ровно один PDF")
+        return ops.pdf_fields(paths[0], out_dir)
+    if op == "pdf-fill":
+        if not 1 <= len(inputs) <= 2:
+            raise ops.ConvertError("Нужен один PDF")
+        try:
+            params = json.loads(form.get("fill") or "{}")
+        except ValueError:
+            params = None
+        return ops.pdf_fill(paths[0], paths[1] if len(inputs) == 2 else None, out_dir, params)
     if op == "pdf-pages":
         try:
             pages = json.loads(form.get("pages") or "[]")

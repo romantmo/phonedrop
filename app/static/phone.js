@@ -2,7 +2,7 @@
 "use strict";
 
 (() => {
-  const { $, el, api, toast, fmtTime, Chat, push } = PD;
+  const { $, el, api, toast, fmtTime, fmtSize, Chat, push, shareInbox } = PD;
   const ROLE = "phone";
   const params = new URLSearchParams(location.search);
   let info = null; // общие настройки с сервера (ключ уведомлений, лимиты)
@@ -201,6 +201,8 @@
     markRead();
   }
 
+  // Другие модули (например, «✍️ Заполнить» у готового скана) открывают инструмент через PDNav.
+  window.PDNav = { openTool: (id) => openTool(id) };
   function openTool(id, pushHistory = true) {
     if (!PDTools.open(id)) return showList(true);
     const already = !$("toolView").hidden;  // например, вернулись из редактора страницы
@@ -319,7 +321,13 @@
     }
     chat.connect();
     push.sync(ROLE, info.vapid_key);
-    PDPeople.refresh();  // чаты с людьми — в том же списке
+    const roomsReady = PDPeople.refresh();  // чаты с людьми — в том же списке
+    if (params.get("share") === "pick" || params.get("share") === "error") {
+      history.replaceState(null, "", "/chat");
+      await roomsReady;
+      return pickShareTarget(params.get("share") === "error");
+    }
+    shareInbox.sweep();
     const shared = params.get("shared");
     const toolId = params.get("t");
     if (toolId && PDTools.has(toolId)) {
@@ -343,6 +351,11 @@
     $("listView").querySelector(".name").textContent = "PhoneDrop";
     push.sync(ROLE, guest.vapid_key);
     setInterval(() => { if (!document.hidden && !openId && $("toolView").hidden) loadChats().catch(() => {}); }, 20000);
+    if (params.get("share") === "pick" || params.get("share") === "error") {
+      history.replaceState(null, "", "/chat");
+      return pickShareTarget(params.get("share") === "error");
+    }
+    shareInbox.sweep();
     const toolId = params.get("t");
     if (toolId && PDTools.has(toolId)) {
       setTab("tools");
@@ -350,6 +363,71 @@
       history.pushState({ t: toolId }, "", `/chat?t=${toolId}`);
       openTool(toolId, false);
     }
+  }
+
+  // ---------- «Поделиться» из другого приложения: выбрать, куда отправить (v2.6)
+  // Что именно прислали, лежит во временном ящике на телефоне (его заполняет sw.js).
+  const SHARE_TOOLS = ["sign", "scan", "office", "compresspdf", "compress", "photo", "pages", "lock", "pdfimg", "merge"];
+
+  async function pickShareTarget(failed) {
+    const got = await shareInbox.load();
+    if (failed || !got || (!got.files.length && !got.text)) {
+      await shareInbox.clear();
+      return toast(failed ? tx("Не получилось принять файл — попробуй поделиться ещё раз") : tx("Нечего было отправить"), true);
+    }
+    const { files, text } = got;
+    const size = files.reduce((n, f) => n + f.size, 0);
+    const what = files.length === 1 ? `${files[0].name} · ${fmtSize(size)}`
+      : files.length ? tx("Файлов: {0} · {1}", files.length, fmtSize(size)) : text.slice(0, 120);
+
+    const close = async (forget) => { backdrop.remove(); if (forget) await shareInbox.clear(); };
+    const row = (icon, label, sub, onclick) => el("button", { type: "button", class: "sh-row", onclick },
+      el("span", { class: "sh-icon" }, icon),
+      el("span", { class: "sh-text" }, el("b", {}, label), sub ? el("small", {}, sub) : null));
+
+    const sections = [];
+    if (!guest && chats.length) {
+      sections.push(el("div", { class: "sh-title" }, tx("💻 Мои компьютеры")),
+        ...chats.map((c) => row("🖥", c.label, c.pc_online ? tx("в сети") : null, async () => {
+          await close(false);
+          await openChat(c.id);
+          if (files.length) await chat.sendFiles(files);
+          if (text) { chat.input.value = text; await chat.sendText(); }
+          await shareInbox.clear();
+        })));
+    }
+    const rooms = (guest ? guest.rooms : PDPeople.rooms()).filter((r) => r.joined);
+    if (rooms.length) {
+      sections.push(el("div", { class: "sh-title" }, tx("👥 Люди")),
+        ...rooms.map((r) => row((r.title.trim()[0] || "?").toUpperCase(), r.title, null, () => {
+          backdrop.remove();
+          location.href = `/room/${r.id}?share=pick`;   // страница чата сама заберёт файлы из ящика
+        })));
+    }
+    const tools = files.length ? SHARE_TOOLS.filter((id) => PDTools.has(id) && PDTools.accepts(id, files)) : [];
+    if (tools.length) {
+      sections.push(el("div", { class: "sh-title" }, tx("🧰 Инструменты")),
+        ...tools.map((id) => {
+          const m = PDTools.meta(id);
+          return row(m.icon, m.title, m.sub, async () => {
+            await close(true);
+            setTab("tools");
+            openTool(id);
+            PDTools.add(files);
+          });
+        }));
+    }
+    if (!sections.length) {
+      await shareInbox.clear();
+      return showGate(tx("Некуда отправить"), tx("Сначала подключи компьютер по QR-коду, потом поделись файлом ещё раз."));
+    }
+    const backdrop = el("div", { class: "sheet-backdrop", onclick: (e) => e.target === backdrop && close(true) },
+      el("div", { class: "sheet share-sheet" },
+        el("h3", {}, tx("Куда отправить?")),
+        el("p", { class: "sh-what", dir: "auto" }, what),
+        el("div", { class: "sh-list" }, ...sections),
+        el("button", { type: "button", class: "cancel", onclick: () => close(true) }, tx("Отмена"))));
+    document.body.append(backdrop);
   }
 
   // ---------- меню

@@ -140,3 +140,50 @@ def test_turn_keys_only_for_our_people(tmp_path, client, pc, phone):
         expected = base64.b64encode(hmac.new(b"s3cret", turn["username"].encode(), hashlib.sha1).digest()).decode()
         assert turn["credential"] == expected  # coturn проверит этот же HMAC
         assert ":" in turn["username"] and "acc:" not in turn["username"]  # id аккаунта не раскрываем
+
+
+def test_call_ring_log_and_report(client, pc, phone, capsys):
+    """v2.6: для починки звонков сервер пишет в журнал, достучался ли он до собеседника,
+    и короткий отчёт телефона о соединении — без IP, имён и содержимого."""
+    rid, owner, guest = setup_room(client, pc, phone)
+    sub = {"endpoint": "https://push.example/mama", "keys": {"p256dh": "a" * 87, "auth": "b" * 22}}
+    assert guest.post("/api/push/subscribe", json=sub).status_code == 200
+    with room_ws(client, rid, guest) as gws:
+        assert owner.post("/api/calls", json={"chat_id": rid, "sdp": SDP, "video": False}).status_code == 200
+        wait_for(gws, "call_ring")
+    assert "call ring: video=0 callee=guest push=1 online=1" in capsys.readouterr().out
+    report = {"chat_id": rid, "stage": "connected", "role": "callee", "device": "android", "turn": "yes",
+              "state": "connected", "ice": "completed", "path_local": "relay", "path_remote": "srflx",
+              "proto": "udp", "relay_proto": "tcp", "sound": "ok", "gather_ms": 812, "secs": 5, "rtt_ms": 61,
+              "audio_in": 40000, "audio_out": 39000, "local_relay": 2, "remote_host": 3}
+    assert guest.post("/api/calls/report", json=report).status_code == 200
+    line = capsys.readouterr().out
+    assert "call report: stage=connected role=callee device=android turn=yes" in line
+    assert "path_local=relay path_remote=srflx proto=udp relay_proto=tcp" in line and "audio_in=40000" in line
+    # чужие слова, IP и мусор в журнал не попадают
+    bad = dict(report, device="1.2.3.4 <script>", proto="udp\ncall report: fake", audio_in="10.0.0.1", secs=True)
+    assert guest.post("/api/calls/report", json=bad).status_code == 200
+    line = capsys.readouterr().out
+    assert "device=- " in line and "proto=- " in line and "audio_in=- " in line and "secs=- " in line
+    assert "1.2.3.4" not in line and "<script>" not in line and line.count("call report:") == 1
+    # посторонний отчёт прислать не может
+    assert Device(client, "room").post("/api/calls/report", json=report).status_code == 404
+    assert guest.post("/api/calls/report", json={"stage": "failed"}).status_code == 404
+
+
+def test_push_error_is_logged_with_status_and_host(client, pc, phone, capsys):
+    rid, owner, guest = setup_room(client, pc, phone)
+    sub = {"endpoint": "https://push.example/mama?secret=1", "keys": {"p256dh": "a" * 87, "auth": "b" * 22}}
+    assert guest.post("/api/push/subscribe", json=sub).status_code == 200
+
+    class Rejected(Exception):
+        response = type("R", (), {"status_code": 403})()
+
+    def fail(info, data, ttl=None):
+        raise Rejected()
+
+    store(client).push_sender = fail
+    owner.post("/api/calls", json={"chat_id": rid, "sdp": SDP})
+    client.portal.call(store(client).flush_push)
+    out = capsys.readouterr().out
+    assert "push error: Rejected 403 push.example" in out and "secret" not in out

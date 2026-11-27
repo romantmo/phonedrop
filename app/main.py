@@ -110,8 +110,9 @@ HEIC_EXTS = {"heic", "heif"}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "avif"} | HEIC_EXTS
 TOOL_OPS = ("office-pdf", "images-pdf", "merge-pdf", "pdf-images", "images-jpg", "compress-pdf",
             # v2.2: фото — размер и формат; страницы PDF (превью, правка); пароль; подпись
-            "images-convert", "pdf-thumbs", "pdf-pages", "pdf-protect", "pdf-unprotect", "pdf-sign")
-PDF_ONE_OPS = ("pdf-images", "compress-pdf", "pdf-thumbs", "pdf-pages", "pdf-protect", "pdf-unprotect")
+            "images-convert", "pdf-thumbs", "pdf-pages", "pdf-protect", "pdf-unprotect", "pdf-sign",
+            "pdf-fields", "pdf-fill")
+PDF_ONE_OPS = ("pdf-images", "compress-pdf", "pdf-thumbs", "pdf-pages", "pdf-protect", "pdf-unprotect", "pdf-fields")
 IMAGE_EXT_MIME = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 
 
@@ -930,7 +931,9 @@ class Store:
         except PushGone:
             self.run("DELETE FROM push_subs WHERE endpoint=?", sub["endpoint"])
         except Exception as exc:
-            print(f"push error: {type(exc).__name__}")  # содержимое сообщений в логи не пишем
+            # Содержимое сообщений в логи не пишем — только тип ошибки, ответ push-сервиса и его имя.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            print(f"push error: {type(exc).__name__} {status or '-'} {urlsplit(sub['endpoint']).hostname or '-'}")
 
     async def flush_push(self) -> None:
         if self.push_tasks:
@@ -1500,6 +1503,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return [(tr(T("{first} (без пароля).pdf", first=first), lang), pdf)]
         if op == "pdf-sign":
             return [(tr(T("{first} (подписан).pdf", first=first), lang), pdf)]
+        if op == "pdf-fill":
+            return [(tr(T("{first} (заполнен).pdf", first=first), lang), pdf)]
+        if op == "pdf-fields":
+            return [("fields.json", "application/json")]
         if op == "office-pdf":
             return [(f"{first}.pdf", "application/pdf")]
         if op == "images-pdf":
@@ -1533,6 +1540,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if (len(inputs) != 2 or not is_pdf(inputs[0][1], inputs[0][2]) or not is_image(inputs[1][1], inputs[1][2])
                     or inputs[1][0].stat().st_size > 2 * MB):
                 raise HTTPException(400, "Нужны PDF и подпись")
+        elif op == "pdf-fill":
+            # PDF и, если есть, картинка подписи (PNG, нарисованная пальцем) — не больше 2 МБ
+            if (not 1 <= len(inputs) <= 2 or not is_pdf(inputs[0][1], inputs[0][2])
+                    or (len(inputs) == 2 and (not is_image(inputs[1][1], inputs[1][2])
+                                              or inputs[1][0].stat().st_size > 2 * MB))):
+                raise HTTPException(400, "Выбери один PDF")
 
     # ------------------------------------------------------------ страницы
 
@@ -2887,6 +2900,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 options = {k: form.get(k)[:20000] for k in ("mode", "rotations", "preset", "size", "format", "pages",
                                                             "split", "password", "sign")
                            if isinstance(form.get(k), str)}
+                if isinstance(form.get("fill"), str):   # «Заполнить»: много надписей — лимит больше
+                    options["fill"] = form.get("fill")[:300_000]
                 title = form.get("name") if isinstance(form.get("name"), str) else None
             finally:
                 await form.close()
@@ -3284,6 +3299,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         elif room and room["guest_hash"]:
             store.push(f"guest:{room['guest_hash']}", payload, ttl)
 
+    def callee_push_count(room: sqlite3.Row, side: str) -> int:
+        if side == "owner":
+            owners = [f"acc:{room['account_id']}"] + [f"dev:{d['id']}" for d in store.q(
+                "SELECT id FROM devices WHERE account_id=? AND mode='remember'", room["account_id"])]
+        else:
+            owners = [f"guest:{room['guest_hash']}"] if room["guest_hash"] else []
+        return sum(store.one("SELECT COUNT(*) AS n FROM push_subs WHERE owner=?", o)["n"] for o in owners)
+
+    def callee_online(room: sqlite3.Row, side: str) -> int:
+        n = sum(1 for who in store.room_sockets.get(room["id"], {}).values() if who == side)
+        if side == "owner":
+            n += len(store.phone_sockets.get(room["account_id"], set()))
+        return n
+
     async def end_call(cid: str, reason: str, by: str | None = None) -> None:
         call = store.calls.pop(cid, None)
         if not call:
@@ -3366,6 +3395,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store.calls[call["id"]] = call
         await to_call_side(call, call["callee"], {"type": "call_ring", "call": call_public(call, call["callee"])})
         push_call(call, missed=False)
+        # Для починки «у собеседника не звонит»: сколько у него push-подписок и открытых окон.
+        print(f"call ring: video={int(call['video'])} callee={call['callee']} "
+              f"push={callee_push_count(room, call['callee'])} online={callee_online(room, call['callee'])}")
         task = asyncio.create_task(ring_timeout(call["id"]))
         store.call_tasks.add(task)
         task.add_done_callback(store.call_tasks.discard)
@@ -3416,6 +3448,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if call["state"] == "ringing" and side == call["caller"]:
             reason = "cancel"
         await end_call(cid, reason, by=side)
+        return {"ok": True}
+
+    # Отчёт телефона о звонке — одна строка в журнал сервера, чтобы понять, почему звонок
+    # не соединился или нет звука. Только слова из списка и числа: без IP, имён и содержимого.
+    REPORT_WORDS = {
+        "stage": ("connected", "failed", "ended"),
+        "role": ("caller", "callee"),
+        "device": ("android", "iphone", "desktop", "other"),
+        "turn": ("yes", "no", "error"),
+        "state": ("new", "connecting", "connected", "disconnected", "failed", "closed"),
+        "ice": ("new", "checking", "connected", "completed", "disconnected", "failed", "closed"),
+        "path_local": ("host", "srflx", "prflx", "relay"),
+        "path_remote": ("host", "srflx", "prflx", "relay"),
+        "proto": ("udp", "tcp"),
+        "relay_proto": ("udp", "tcp", "tls"),
+        "sound": ("ok", "blocked"),
+    }
+    REPORT_NUMBERS = ("gather_ms", "secs", "rtt_ms", "audio_in", "audio_out", "local_host", "local_srflx",
+                      "local_relay", "remote_host", "remote_srflx", "remote_relay")
+
+    @app.post("/api/calls/report")
+    async def call_report(request: Request):
+        body = await call_body(request)
+        room, _ = call_chat(request, body.get("chat_id"))
+        limiter.hit(f"call-report:{room['id']}", 30, 600)
+        parts = []
+        for key, allowed in REPORT_WORDS.items():
+            value = body.get(key)
+            parts.append(f"{key}={value if value in allowed else '-'}")
+        for key in REPORT_NUMBERS:
+            value = body.get(key)
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e12
+            parts.append(f"{key}={int(value) if ok else '-'}")
+        print("call report: " + " ".join(parts))
         return {"ok": True}
 
     # ------------------------------------------------------------ WebSocket

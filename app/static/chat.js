@@ -12,6 +12,8 @@ window.PD = (() => {
       if (value === null || value === undefined || value === false) continue;
       if (key === "class") node.className = value;
       else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      // style — через CSSOM: строгий CSP (style-src 'self') запрещает атрибут style="…", а так можно
+      else if (key === "style") node.style.cssText = value;
       else node.setAttribute(key, value === true ? "" : value);
     }
     for (const child of children) if (child !== null && child !== undefined) node.append(child);
@@ -840,5 +842,40 @@ window.PD = (() => {
     },
   };
 
-  return { $, el, toast, api, fmtSize, fmtTime, fmtDuration, dayLabel, copyText, Chat, push, alerts, canShareFiles, shareFiles, prefetchShare };
+  // ---------- «Поделиться» из других приложений: что лежит во временном ящике (его заполняет sw.js)
+  const shareInbox = {
+    async load() {
+      if (!("caches" in window)) return null;
+      try {
+        const box = await caches.open("pd-share-inbox");
+        const metaRes = await box.match("/__share/meta");
+        if (!metaRes) return null;
+        const meta = await metaRes.json();
+        if (Date.now() - meta.at > 60 * 60 * 1000) { await this.clear(); return null; }  // старше часа — забываем
+        const files = [];
+        for (let i = 0; i < meta.count; i++) {
+          const r = await box.match(`/__share/${i}`);
+          if (!r) continue;
+          const blob = await r.blob();
+          files.push(new File([blob], decodeURIComponent(r.headers.get("X-Name") || "file"), { type: blob.type }));
+        }
+        return { text: meta.text || "", files };
+      } catch {
+        return null;
+      }
+    },
+    async clear() {
+      try { if ("caches" in window) await caches.delete("pd-share-inbox"); } catch { /* не важно */ }
+    },
+    // При обычном запуске: файлы, которые так и не отправили (приложение закрыли посреди выбора), — старше часа стираем.
+    async sweep() {
+      try {
+        if (!("caches" in window) || !(await caches.has("pd-share-inbox"))) return;
+        const meta = await (await caches.open("pd-share-inbox")).match("/__share/meta");
+        if (!meta || Date.now() - (await meta.json()).at > 60 * 60 * 1000) await this.clear();
+      } catch { /* не важно */ }
+    },
+  };
+
+  return { $, el, toast, api, fmtSize, fmtTime, fmtDuration, dayLabel, copyText, Chat, push, alerts, canShareFiles, shareFiles, prefetchShare, shareInbox };
 })();

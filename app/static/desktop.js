@@ -342,6 +342,8 @@
     $("toolSub").textContent = tx("Сканер и конвертеры. Готовый файл можно скачать или отправить на телефон");
     PDTools.renderHome($("toolsHome"), openTool);
   }
+  // Другие модули (например, «✍️ Заполнить» у готового скана) открывают инструмент через PDNav.
+  window.PDNav = { openTool: (id) => openTool(id) };
   function openTool(id) {
     if (!PDTools.open(id)) return;
     $("toolsHome").hidden = true;

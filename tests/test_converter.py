@@ -384,3 +384,90 @@ def test_pdf_sign_on_rotated_page(tmp_path):
     assert W > H  # страница лежит боком, как на экране
     assert img.getpixel((5, 5)) < 60  # подпись в левом верхнем углу видимой страницы
     assert img.getpixel((W - 5, H - 5)) > 240
+
+
+# ------------------------------------------------- v2.6: заполнить и подписать
+
+FORM = Path(__file__).parent / "fixtures" / "form.pdf"   # 2 страницы: поле name, галочка agree, радио sex (m/f), список city
+
+
+def dark_box(img, box) -> bool:
+    w, h = img.size
+    return img.crop((int(box[0] * w), int(box[1] * h), int(box[2] * w), int(box[3] * h))).getextrema()[0] < 120
+
+
+def test_pdf_fields_lists_form(tmp_path):
+    import json
+    (out,) = ops.pdf_fields(FORM, out_dir(tmp_path, "f"))
+    data = json.loads(out.read_text())
+    assert data["pages"] == 2
+    by = {(f["name"], f.get("on")): f for f in data["fields"]}
+    assert by[("name", None)]["type"] == "text" and by[("agree", "/Yes")]["type"] == "check"
+    assert by[("sex", "/m")]["type"] == "radio" and by[("sex", "/f")]["type"] == "radio"
+    assert by[("city", None)]["type"] == "choice" and "Haifa" in by[("city", None)]["options"]
+    name = by[("name", None)]
+    assert 0.1 < name["x"] < 0.2 and name["y"] < 0.1 and name["page"] == 0   # поле сверху слева
+    (empty,) = ops.pdf_fields(make_text_pdf(tmp_path, 1), out_dir(tmp_path, "e"))
+    assert json.loads(empty.read_text())["fields"] == []
+
+
+def test_pdf_fill_text_marks_signature_and_fields(tmp_path):
+    sig = tmp_path / "sig.png"
+    img = Image.new("RGBA", (300, 100), (0, 0, 0, 0))
+    for x in range(20, 280):
+        for dy in range(-3, 4):
+            img.putpixel((x, 50 + dy), (20, 30, 120, 255))
+    img.save(sig)
+    params = {
+        "items": [
+            {"page": 0, "kind": "text", "x": 0.1, "y": 0.5, "h": 0.03, "text": "Роман\nשלום 123"},
+            {"page": 0, "kind": "check", "x": 0.7, "y": 0.5, "h": 0.04},
+            {"page": 1, "kind": "cross", "x": 0.1, "y": 0.1, "h": 0.05},
+            {"page": 1, "kind": "sign", "x": 0.5, "y": 0.7, "w": 0.3},
+        ],
+        "fields": {"name": "Иван", "agree": True, "sex": "/f", "city": "Haifa"},
+    }
+    (out,) = ops.pdf_fill(FORM, sig, out_dir(tmp_path, "o"), params)
+    reader = PdfReader(out)
+    assert len(reader.pages) == 2
+    assert "/AcroForm" not in reader.trailer["/Root"]          # поля впечатаны в страницу
+    assert not any(reader.pages[i].get("/Annots") for i in range(2))
+    pdf = pdfium.PdfDocument(out)
+    p0 = pdf[0].render(scale=1).to_pil().convert("L")
+    p1 = pdf[1].render(scale=1).to_pil().convert("L")
+    pdf.close()
+    assert dark_box(p0, (0.1, 0.5, 0.3, 0.6))     # наш текст
+    assert dark_box(p0, (0.69, 0.5, 0.78, 0.56))  # галочка
+    assert dark_box(p0, (0.16, 0.03, 0.5, 0.07))  # значение поля name
+    assert dark_box(p1, (0.1, 0.1, 0.18, 0.17))   # крестик
+    assert dark_box(p1, (0.5, 0.7, 0.8, 0.8))     # подпись
+    assert not dark_box(p1, (0.0, 0.3, 0.45, 0.65))
+
+
+def test_pdf_fill_validation(tmp_path):
+    src = make_text_pdf(tmp_path, 1)
+    with pytest.raises(ops.ConvertError):
+        ops.pdf_fill(src, None, out_dir(tmp_path, "a"), {"items": []})
+    with pytest.raises(ops.ConvertError):
+        ops.pdf_fill(src, None, out_dir(tmp_path, "b"), {"items": [{"page": 3, "kind": "text", "x": 0.1, "y": 0.1, "h": 0.02, "text": "x"}]})
+    with pytest.raises(ops.ConvertError):
+        ops.pdf_fill(src, None, out_dir(tmp_path, "c"), {"items": [{"page": 0, "kind": "sign", "x": 0.1, "y": 0.1, "w": 0.3}]})
+    with pytest.raises(ops.ConvertError):
+        ops.pdf_fill(src, None, out_dir(tmp_path, "d"), {"items": [{"page": 0, "kind": "evil", "x": 0.1, "y": 0.1}]})
+    with pytest.raises(ops.ConvertError):
+        ops.pdf_fill(src, None, out_dir(tmp_path, "e"), {"items": [{"page": 0, "kind": "text", "x": 0.1, "y": 0.1, "h": 5, "text": "x"}]})
+    (ok,) = ops.pdf_fill(src, None, out_dir(tmp_path, "f"), {"items": [{"page": 0, "kind": "text", "x": 0.1, "y": 0.1, "h": 0.02, "text": "ok"}]})
+    assert ok.exists()
+
+
+def test_fill_endpoint_and_large_thumbs():
+    with TestClient(app) as c:
+        r = c.post("/convert/pdf-fields", files={"files": ("form.pdf", FORM.read_bytes(), "application/pdf")})
+        assert r.status_code == 200
+        r = c.post("/convert/pdf-fill", files={"files": ("form.pdf", FORM.read_bytes(), "application/pdf")},
+                   data={"fill": '{"fields": {"name": "Test"}}'})
+        assert r.status_code == 200
+        small = c.post("/convert/pdf-thumbs", files={"files": ("form.pdf", FORM.read_bytes(), "application/pdf")})
+        large = c.post("/convert/pdf-thumbs", files={"files": ("form.pdf", FORM.read_bytes(), "application/pdf")},
+                       data={"size": "large"})
+        assert len(large.content) > len(small.content)

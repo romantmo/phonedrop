@@ -609,3 +609,296 @@ def pdf_sign(path: Path, sig_path: Path, out_dir: Path, params) -> list[Path]:
     with out.open("wb") as f:
         writer.write(f)
     return [out]
+
+
+# ------------------------------------------------- заполнить и подписать PDF (v2.6)
+# Текст, галочки и подпись кладутся поверх страницы картинкой (как ручка на бумаге): так пишутся
+# любые языки — русский, иврит (справа налево), английский. Настоящие поля PDF-форм заполняются
+# как поля (их потом можно поправить в любой программе).
+
+FONT_PATHS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",   # в образе есть (fonts-dejavu-core)
+)
+INK = (17, 24, 64, 255)       # тёмно-синие «чернила», как у шариковой ручки
+FILL_MAX_ITEMS = 300
+FILL_MAX_TEXT = 1000
+FILL_MAX_FIELDS = 500
+_FONT_PX = 96                 # текст рисуем крупно, потом уменьшаем — так он чёткий при печати
+
+
+def _font():
+    from PIL import ImageFont
+    for p in FONT_PATHS:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, _FONT_PX)
+    raise ConvertError("На сервере нет шрифта для текста")
+
+
+def _text_image(text: str) -> Image.Image:
+    """Текст (несколько строк, любой язык) → картинка с прозрачным фоном.
+    Верх картинки — линия верхних выносных элементов, как у строки в браузере."""
+    from PIL import ImageDraw
+    font = _font()
+    spacing = 0   # строки вплотную — как в браузере с line-height 1.17
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    left, top, right, bottom = probe.multiline_textbbox((0, 0), text, font=font, spacing=spacing, anchor="la")
+    width, height = max(1, right - min(left, 0) + 4), max(1, bottom + 4)
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(img).multiline_text((-min(left, 0) + 2, 0), text, font=font, fill=INK, spacing=spacing, anchor="la")
+    return img
+
+
+def _stamp_page(page, placements: list) -> None:
+    """Кладёт поверх страницы картинки: placements — (img RGBA, left, bottom, width, height) в точках PDF."""
+    stamp = PdfWriter()
+    sheet = stamp.add_blank_page(width=float(page.mediabox.right) + 1, height=float(page.mediabox.top) + 1)
+    xobjects = DictionaryObject()
+    commands = []
+    for n, (img, left, bottom, width, height) in enumerate(placements):
+        rgb = _image_stream(img.convert("RGB"))
+        rgb[NameObject("/SMask")] = stamp._add_object(_image_stream(img.getchannel("A"), gray=True))
+        name = f"/PdFill{n}"
+        xobjects[NameObject(name)] = stamp._add_object(rgb)
+        commands.append(f"q {width:.3f} 0 0 {height:.3f} {left:.3f} {bottom:.3f} cm {name} Do Q")
+    content = DecodedStreamObject()
+    content.set_data("\n".join(commands).encode())
+    sheet[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): xobjects})
+    sheet[NameObject("/Contents")] = stamp._add_object(content)
+    sheet[NameObject("/MediaBox")] = ArrayObject([FloatObject(v) for v in page.mediabox])
+    buf = io.BytesIO()
+    stamp.write(buf)
+    buf.seek(0)
+    page.merge_page(PdfReader(buf).pages[0])
+
+
+def _field_name(annot) -> str:
+    parts, node, guard = [], annot, 0
+    while node is not None and guard < 20:
+        t = node.get("/T")
+        if t is not None:
+            parts.append(str(t))
+        parent = node.get("/Parent")
+        node = parent.get_object() if parent is not None else None
+        guard += 1
+    return ".".join(reversed(parts))
+
+
+def _inherited(annot, key):
+    node, guard = annot, 0
+    while node is not None and guard < 20:
+        if key in node:
+            return node[key]
+        parent = node.get("/Parent")
+        node = parent.get_object() if parent is not None else None
+        guard += 1
+    return None
+
+
+def pdf_fields(path: Path, out_dir: Path) -> list[Path]:
+    """Поля PDF-формы: где они на странице (доли 0…1, как видит человек), тип, значение."""
+    import json
+    reader = _read_pdf(path)
+    fields = []
+    for index, page in enumerate(reader.pages):
+        if len(fields) >= FILL_MAX_FIELDS:
+            break
+        annots = page.get("/Annots")
+        if not annots or int(page.get("/Rotate", 0) or 0) % 360:
+            continue  # поля на повёрнутых страницах заполняются, но место показать не можем
+        box = page.cropbox
+        pw, ph = float(box.width), float(box.height)
+        for ref in annots.get_object():
+            annot = ref.get_object()
+            if annot.get("/Subtype") != "/Widget":
+                continue
+            ft = _inherited(annot, "/FT")
+            flags = int(_inherited(annot, "/Ff") or 0)
+            name = _field_name(annot)
+            rect = annot.get("/Rect")
+            if not name or ft not in ("/Tx", "/Btn", "/Ch") or rect is None or flags & 1:  # 1 = только чтение
+                continue
+            x1, y1, x2, y2 = (float(v) for v in rect)
+            item = {
+                "name": name, "page": index,
+                "x": (min(x1, x2) - float(box.left)) / pw, "y": (float(box.top) - max(y1, y2)) / ph,
+                "w": abs(x2 - x1) / pw, "h": abs(y2 - y1) / ph,
+            }
+            value = _inherited(annot, "/V")
+            if ft == "/Tx":
+                item.update(type="text", value=str(value) if value is not None else "",
+                            multiline=bool(flags & (1 << 12)))
+            elif ft == "/Ch":
+                opts = []
+                for o in (_inherited(annot, "/Opt") or [])[:200]:
+                    o = o.get_object() if hasattr(o, "get_object") else o
+                    opts.append(str(o[1] if isinstance(o, list) and len(o) > 1 else o[0] if isinstance(o, list) else o))
+                item.update(type="choice", value=str(value) if value is not None else "", options=opts)
+            else:
+                if flags & (1 << 16):  # кнопка-действие, не галочка
+                    continue
+                states = [k for k in (annot.get("/AP", {}).get("/N", {}) or {}).keys() if k != "/Off"]
+                on = states[0] if states else "/Yes"
+                item.update(type="radio" if flags & (1 << 15) else "check", on=str(on),
+                            value=str(value) == str(on))
+            fields.append(item)
+    out = out_dir / "fields.json"
+    out.write_text(json.dumps({"pages": len(reader.pages), "fields": fields}, ensure_ascii=False))
+    return [out]
+
+
+def pdf_fill(path: Path, sig_path: Path | None, out_dir: Path, params) -> list[Path]:
+    """Заполняет PDF. params: items — что положить поверх страниц (текст, ✓, ✗, подпись),
+    fields — значения настоящих полей формы. Координаты — доли видимой страницы (0…1)."""
+    if not isinstance(params, dict):
+        raise ConvertError("Неверные данные для заполнения")
+    items = params.get("items") or []
+    fields = params.get("fields") or {}
+    if not isinstance(items, list) or not isinstance(fields, dict) or len(items) > FILL_MAX_ITEMS \
+            or len(fields) > FILL_MAX_FIELDS:
+        raise ConvertError("Неверные данные для заполнения")
+    if not items and not fields:
+        raise ConvertError("Добавь текст, галочку или подпись")
+    reader = _read_pdf(path)
+    writer = PdfWriter(clone_from=reader)
+    sig = _signature_image(sig_path) if sig_path is not None else None
+
+    # 1) Настоящие поля формы — впечатываем в страницу
+    values = {}
+    for name, value in fields.items():
+        if not isinstance(name, str) or len(name) > 300:
+            continue
+        if isinstance(value, bool) or (isinstance(value, str) and len(value) <= FILL_MAX_TEXT):
+            values[name] = value
+    field_stamps = _fill_fields(writer, values) if values or "/AcroForm" in writer._root_object else {}
+
+    # 2) Наклейки поверх страниц
+    by_page: dict[int, list] = {i: [] for i in field_stamps}
+    for it in items:
+        if not isinstance(it, dict):
+            raise ConvertError("Неверные данные для заполнения")
+        try:
+            index = int(it.get("page"))
+            x, y = float(it.get("x")), float(it.get("y"))
+        except (TypeError, ValueError):
+            raise ConvertError("Неверные данные для заполнения")
+        if not (0 <= index < len(writer.pages) and -0.05 <= x < 1 and -0.05 <= y < 1):
+            raise ConvertError("Неверные данные для заполнения")
+        by_page.setdefault(index, []).append((it, x, y))
+
+    for index, entries in by_page.items():
+        page = writer.pages[index]
+        page.transfer_rotation_to_content()   # повёрнутая страница: координаты как на экране
+        box = page.cropbox
+        pw, ph = float(box.width), float(box.height)
+        placements = list(field_stamps.get(index, []))
+        for it, x, y in entries:
+            kind = it.get("kind")
+            if kind == "sign":
+                if sig is None:
+                    raise ConvertError("Нарисуй подпись")
+                try:
+                    w = float(it.get("w"))
+                except (TypeError, ValueError):
+                    raise ConvertError("Неверные данные для заполнения")
+                if not 0.02 <= w <= 1:
+                    raise ConvertError("Неверные данные для заполнения")
+                img = sig
+                width = w * pw
+                height = width * img.height / img.width
+            elif kind in ("text", "check", "cross"):
+                try:
+                    h = float(it.get("h"))
+                except (TypeError, ValueError):
+                    raise ConvertError("Неверные данные для заполнения")
+                if not 0.005 <= h <= 0.3:
+                    raise ConvertError("Неверные данные для заполнения")
+                text = {"check": "✓", "cross": "✗"}.get(kind) or it.get("text")
+                if not isinstance(text, str) or not text.strip() or len(text) > FILL_MAX_TEXT:
+                    continue
+                img = _text_image(text.rstrip())
+                scale = h * pw / _FONT_PX          # h — размер шрифта в долях ширины страницы
+                width, height = img.width * scale, img.height * scale
+            else:
+                raise ConvertError("Неверные данные для заполнения")
+            left = float(box.left) + x * pw
+            bottom = float(box.top) - y * ph - height
+            placements.append((img, left, bottom, width, height))
+        if placements:
+            _stamp_page(page, placements)
+
+    out = out_dir / "result.pdf"
+    with out.open("wb") as f:
+        writer.write(f)
+    return [out]
+
+
+def _fit_text(text: str, box_w: float, box_h: float, multiline: bool):
+    """Картинка текста и размер шрифта (в точках), чтобы текст влез в поле."""
+    img = _text_image(text)
+    lines = max(1, text.count("\n") + 1)
+    size = min(box_h * (0.62 if not multiline else 0.9 / lines), 11.0)
+    if img.width * size / _FONT_PX > box_w * 0.96:
+        size = box_w * 0.96 * _FONT_PX / img.width
+    return img, max(size, 4.0)
+
+
+def _fill_fields(writer: PdfWriter, values: dict) -> dict:
+    """Поля формы «впечатываются» в страницу (как при печати): так их одинаково видно в любой
+    программе и на любом телефоне, на любом языке. Возвращает наклейки по страницам."""
+    placements: dict[int, list] = {}
+    for index, page in enumerate(writer.pages):
+        annots = page.get("/Annots")
+        if not annots or int(page.get("/Rotate", 0) or 0) % 360:
+            continue
+        keep = ArrayObject()
+        for ref in annots.get_object():
+            annot = ref.get_object()
+            ft = _inherited(annot, "/FT")
+            if annot.get("/Subtype") != "/Widget" or ft not in ("/Tx", "/Btn", "/Ch") or annot.get("/Rect") is None:
+                keep.append(ref)
+                continue
+            flags = int(_inherited(annot, "/Ff") or 0)
+            if ft == "/Btn" and flags & (1 << 16):   # кнопка-действие
+                keep.append(ref)
+                continue
+            name = _field_name(annot)
+            x1, y1, x2, y2 = (float(v) for v in annot["/Rect"])
+            left, bottom, bw, bh = min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)
+            current = _inherited(annot, "/V")
+            value = values.get(name, None)
+            img = size = None
+            if ft == "/Btn":
+                states = [k for k in (annot.get("/AP", {}).get("/N", {}) or {}).keys() if k != "/Off"]
+                on = str(states[0] if states else "/Yes")
+                if flags & (1 << 15):
+                    picked = (value == on) if value is not None else str(current) == on
+                    mark = "●"
+                else:
+                    picked = (value is True) if value is not None else str(current) == on
+                    mark = "✓"
+                if picked:
+                    img = _text_image(mark)
+                    size = bh * 0.9
+            else:
+                text = value if isinstance(value, str) else (str(current) if current is not None else "")
+                if text.strip():
+                    img, size = _fit_text(text.strip(), bw, bh, bool(flags & (1 << 12)))
+            if img is not None:
+                scale = size / _FONT_PX
+                w, h = img.width * scale, img.height * scale
+                if ft == "/Btn":
+                    px, py = left + (bw - w) / 2, bottom + (bh - h) / 2
+                elif flags & (1 << 12):
+                    px, py = left + 2, bottom + bh - h - 1
+                else:
+                    px, py = left + 2, bottom + (bh - h) / 2
+                placements.setdefault(index, []).append((img, px, py, w, h))
+        page[NameObject("/Annots")] = keep
+    # Все поля впечатаны — форма больше не нужна (иначе программы нарисуют пустые поля поверх).
+    root = writer._root_object
+    remaining = any(
+        ref.get_object().get("/Subtype") == "/Widget"
+        for page in writer.pages for ref in (page.get("/Annots") or []))
+    if "/AcroForm" in root and not remaining:
+        del root["/AcroForm"]
+    return placements

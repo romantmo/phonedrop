@@ -5,7 +5,7 @@
 "use strict";
 
 (() => {
-  const { $, el, api, toast, fmtSize, fmtDuration, copyText, Chat, push, canShareFiles } = PD;
+  const { $, el, api, toast, fmtSize, fmtDuration, copyText, Chat, push, canShareFiles, shareInbox } = PD;
   const ROLE = "room";
   const mobile = matchMedia("(pointer: coarse)").matches;
   const rid = (location.pathname.match(/^\/room\/([0-9a-f]{32})$/) || [])[1] || null;
@@ -508,6 +508,13 @@
       if (room.me === "owner" && !room.joined && !invite) await makeInvite();
     }
     if (!canShareFiles && !navigator.share) $("invShare").hidden = true;
+    if (params.get("share") === "pick") {   // «Поделиться» из другого приложения → в этот чат (v2.6)
+      history.replaceState(null, "", location.pathname);
+      const got = await shareInbox.load();
+      await shareInbox.clear();
+      if (got && got.files.length) chat.sendFiles(got.files);
+      if (got && got.text) { chat.input.value = got.text; await chat.sendText(); }
+    }
     markRead();
   }
 

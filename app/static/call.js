@@ -180,10 +180,16 @@ window.PDCall = (() => {
   }
 
   // ------------------------------------------------ соединение
+  // Адреса STUN/TURN. Не получилось — звоним без TURN (напрямую часто тоже работает),
+  // но запоминаем это для отчёта о звонке.
+  let iceNote = "no";
   async function iceServers() {
     try {
-      return (await api(opts.role, "/api/calls/ice")).ice_servers || [];
+      const list = (await api(opts.role, "/api/calls/ice")).ice_servers || [];
+      iceNote = list.some((s) => [].concat(s.urls).some((u) => String(u).startsWith("turn:"))) ? "yes" : "no";
+      return list;
     } catch {
+      iceNote = "error";
       return [];
     }
   }
@@ -208,14 +214,83 @@ window.PDCall = (() => {
     }
   }
 
-  // Ждём, пока браузер найдёт все пути соединения (обычно меньше секунды, максимум 3 с).
+  // Ждём, пока браузер найдёт пути соединения (обычно меньше секунды). Главное — дождаться пути
+  // через наш TURN: на мобильном интернете без него звонок соединяется, а звука нет.
+  // Поэтому с TURN ждём до 8 секунд, но как только путь через TURN нашёлся — ещё полсекунды и всё.
+  const hasRelay = (pc) => / typ relay /.test((pc.localDescription && pc.localDescription.sdp) || "");
   function gathered(pc) {
-    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    const t0 = Date.now();
     return new Promise((resolve) => {
-      const done = () => { clearTimeout(t); resolve(); };
-      const t = setTimeout(resolve, 3000);
-      pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") done(); });
+      let timer = null;
+      let soon = null;
+      const done = () => {
+        clearTimeout(timer);
+        clearTimeout(soon);
+        pc.removeEventListener("icegatheringstatechange", onState);
+        pc.removeEventListener("icecandidate", onCandidate);
+        if (cur) cur.gatherMs = Date.now() - t0;
+        resolve();
+      };
+      const relaySoon = () => { if (!soon) soon = setTimeout(done, 500); };
+      const onState = () => { if (pc.iceGatheringState === "complete") done(); };
+      const onCandidate = (e) => { if (e.candidate && / typ relay /.test(e.candidate.candidate + " ")) relaySoon(); };
+      pc.addEventListener("icegatheringstatechange", onState);
+      pc.addEventListener("icecandidate", onCandidate);
+      timer = setTimeout(done, iceNote === "yes" ? 8000 : 3000);
+      if (pc.iceGatheringState === "complete") done();
+      else if (hasRelay(pc)) relaySoon();
     });
+  }
+
+  // ------------------------------------------------ отчёт о звонке (для починки звонков)
+  // Одна строка в журнал сервера: соединились ли, напрямую или через TURN, по UDP или TCP,
+  // дошёл ли звук. Без IP-адресов и без содержания разговора.
+  function candidates(sdp) {
+    const n = { host: 0, srflx: 0, prflx: 0, relay: 0 };
+    for (const m of String(sdp || "").matchAll(/ typ (host|srflx|prflx|relay)/g)) n[m[1]]++;
+    return n;
+  }
+
+  const DEVICE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && MOBILE) ? "iphone"
+    : /Android/.test(navigator.userAgent) ? "android" : MOBILE ? "other" : "desktop";
+
+  async function report(stage) {
+    const c = cur;
+    if (!c || !c.pc || !c.chat || (c.reported || []).includes(stage)) return;
+    c.reported = (c.reported || []).concat(stage);
+    const pc = c.pc;
+    const local = candidates(pc.localDescription && pc.localDescription.sdp);
+    const remote = candidates(pc.remoteDescription && pc.remoteDescription.sdp);
+    const data = {
+      chat_id: c.chat, stage, role: c.incoming ? "callee" : "caller", device: DEVICE, turn: c.turn || "no",
+      state: pc.connectionState, ice: pc.iceConnectionState, gather_ms: c.gatherMs || 0,
+      local_host: local.host, local_srflx: local.srflx, local_relay: local.relay,
+      remote_host: remote.host, remote_srflx: remote.srflx, remote_relay: remote.relay,
+      sound: ui && !ui.sound.hidden ? "blocked" : "ok",
+      secs: c.since ? Math.round((Date.now() - c.since) / 1000) : 0,
+    };
+    if (stage === "connected") {
+      try {
+        const stats = await pc.getStats();
+        let pair = null;
+        stats.forEach((s) => {
+          if (s.type === "transport" && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
+        });
+        if (!pair) stats.forEach((s) => { if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = pair || s; });
+        if (pair) {
+          const l = stats.get(pair.localCandidateId) || {};
+          const r = stats.get(pair.remoteCandidateId) || {};
+          Object.assign(data, { path_local: l.candidateType, path_remote: r.candidateType,
+            proto: l.protocol, relay_proto: l.relayProtocol, rtt_ms: Math.round((pair.currentRoundTripTime || 0) * 1000) });
+        }
+        stats.forEach((s) => {
+          if (s.kind !== "audio") return;
+          if (s.type === "inbound-rtp") data.audio_in = (data.audio_in || 0) + (s.bytesReceived || 0);
+          if (s.type === "outbound-rtp") data.audio_out = (data.audio_out || 0) + (s.bytesSent || 0);
+        });
+      } catch { /* без подробностей */ }
+    }
+    api(opts.role, "/api/calls/report", Object.assign(jsonBody(data), { keepalive: true })).catch(() => {});
   }
 
   function newPeer(servers, call) {
@@ -237,12 +312,15 @@ window.PDCall = (() => {
           cur.clock = setInterval(() => setStatus(fmt((Date.now() - cur.since) / 1000)), 1000);
           setStatus("0:00");
           wakeLock();
+          const mine = cur;
+          setTimeout(() => { if (cur === mine) report("connected"); }, 5000);
         } else {
           setStatus(fmt((Date.now() - cur.since) / 1000));
         }
       } else if (s === "disconnected") {
         setStatus(tx("Связь прервалась, восстанавливаю…"));
       } else if (s === "failed") {
+        report("failed");
         finish("failed", true);
       }
     };
@@ -372,6 +450,8 @@ window.PDCall = (() => {
       if (!cur) { local.getTracks().forEach((t) => t.stop()); return; }
       cur.local = local;
       cur.videoTrack = local.getVideoTracks()[0] || null;
+      cur.chat = room.id;
+      cur.turn = iceNote;
       cur.pc = newPeer(servers);
       // Всегда договариваемся и о звуке, и о видео: тогда камеру или экран можно включить
       // посреди аудиозвонка без переподключения.
@@ -436,6 +516,8 @@ window.PDCall = (() => {
       if (!data.sdp) throw new Error(tx("Звонок уже закончился"));
       cur.local = local;
       cur.videoTrack = local.getVideoTracks()[0] || null;
+      cur.chat = call.chat_id;
+      cur.turn = iceNote;
       cur.pc = newPeer(servers);
       cur.pc.ondatachannel = (e) => wireControl(e.channel);
       await cur.pc.setRemoteDescription({ type: "offer", sdp: data.sdp });
@@ -488,6 +570,9 @@ window.PDCall = (() => {
   };
 
   function finish(reason, notify) {
+    // Ответили, но так и не соединились — это и есть случай, который надо чинить.
+    // (и короткий разговор, который закончился раньше подробного отчёта через 5 секунд).
+    if (cur && cur.pc && cur.pc.remoteDescription && !(cur.reported || []).includes("connected")) report("ended");
     const since = cur && cur.since;
     const wasIncomingRinging = cur && cur.incoming && !cur.pc;
     cleanup();

@@ -22,10 +22,11 @@ window.PDTools = (() => {
       action: tx("Сделать PDF"),
     },
     {
-      id: "sign", op: "pdf-sign", icon: "✍️", title: tx("Подписать PDF"),
-      sub: tx("Подпись пальцем или мышкой"),
-      hint: tx("Выбери PDF, нажми на страницу и поставь подпись туда, где нужно."),
-      accept: PDF_ACCEPT, multi: false, min: 1, pages: "sign", action: tx("Подписать"),
+      // v2.6: не только подпись — текст, галочки, дата и поля PDF-форм. Подходит и фото документа.
+      id: "sign", op: "pdf-fill", icon: "✍️", title: tx("Заполнить и подписать"),
+      sub: tx("Текст, галочки, подпись, поля форм"),
+      hint: tx("Выбери PDF или фото документа. Нажми на страницу: впиши текст, поставь галочки и подпись."),
+      accept: PDF_ACCEPT + "," + IMAGE_ACCEPT, multi: true, min: 1, pages: "fill", action: tx("Сохранить PDF"),
     },
     {
       id: "office", op: "office-pdf", icon: "📄", title: tx("Документ → PDF"),
@@ -102,6 +103,8 @@ window.PDTools = (() => {
   let pages = [];      // «Страницы PDF» / «Подписать»: [{ i, rot, url }]
   let pagesLoading = false;
   let sign = null;     // { page, x, y, w } — где стоит подпись
+  let fill = null;     // «Заполнить»: { items, fields } — что добавлено
+  let formFields = []; // поля PDF-формы, которые нашёл сервер
   let busy = false;
   let uploading = 0;   // сколько фото сейчас загружается (сканер)
 
@@ -139,6 +142,8 @@ window.PDTools = (() => {
     results = [];
     pages = [];
     sign = null;
+    fill = null;
+    formFields = [];
     fieldVal = "";
     optVals = Object.fromEntries((tool.opts || []).map((o) => [o.key, o.def]));
     $("toolResults").hidden = true;
@@ -212,6 +217,7 @@ window.PDTools = (() => {
       if (!files.length) return;
     }
     if (tool.scanner) return uploadScan(files);
+    if (tool.pages === "fill") return prepareFill(files);
     if (tool.pages) {
       items = [{ file: files[0], rot: 0, preview: null }];
       staleResults();
@@ -230,17 +236,52 @@ window.PDTools = (() => {
     render();
   }
 
+  // «Заполнить»: фото документа сначала становятся PDF (как в сканере), потом — страницы и поля.
+  async function prepareFill(files) {
+    const pdf = files.find((f) => /\.pdf$/i.test(f.name) || f.type === "application/pdf");
+    items.forEach((i) => i.preview && URL.revokeObjectURL(i.preview));
+    staleResults();
+    if (pdf) {
+      items = [{ file: pdf, rot: 0, preview: null }];
+      return loadPages();
+    }
+    items = [];
+    pages = [];
+    pagesLoading = true;
+    render();
+    try {
+      const fd = new FormData();
+      for (const f of files.filter(isImage).slice(0, MAX_FILES)) fd.append("files", f, f.name);
+      fd.append("mode", "doc");
+      fd.append("name", tx("Документ"));
+      const data = await api(ROLE, "/api/tools/images-pdf", { method: "POST", body: fd });
+      const r = data.results[0];
+      const blob = await (await fetch(r.url, { credentials: "same-origin" })).blob();
+      items = [{ file: new File([blob], r.name, { type: "application/pdf" }), rot: 0, preview: null }];
+    } catch (e) {
+      pagesLoading = false;
+      render();
+      return toast(e.message, true);
+    }
+    return loadPages();
+  }
+
   // «Страницы PDF» и «Подписать»: сервер рисует маленькие картинки страниц.
   async function loadPages() {
     pages = [];
     sign = null;
+    fill = null;
+    formFields = [];
     pagesLoading = true;
     render();
     const fd = new FormData();
     fd.append("files", items[0].file, items[0].file.name);
+    if (tool.pages === "fill") fd.append("size", "large");   // крупно — удобно попадать пальцем
     try {
+      const fieldsReq = tool.pages === "fill" ? loadFields() : Promise.resolve([]);
       const data = await api(ROLE, "/api/tools/pdf-thumbs", { method: "POST", body: fd });
       pages = data.results.map((r, i) => ({ i, rot: 0, url: r.url }));
+      formFields = await fieldsReq;
     } catch (e) {
       items = [];
       toast(e.message, true);
@@ -248,6 +289,26 @@ window.PDTools = (() => {
       pagesLoading = false;
       render();
     }
+  }
+
+  async function loadFields() {
+    const fd = new FormData();
+    fd.append("files", items[0].file, items[0].file.name);
+    try {
+      const data = await api(ROLE, "/api/tools/pdf-fields", { method: "POST", body: fd });
+      const json = await (await fetch(data.results[0].url, { credentials: "same-origin" })).json();
+      return json.fields || [];
+    } catch {
+      return [];   // поля — приятное дополнение; без них заполнять всё равно можно
+    }
+  }
+
+  async function openFill(start = 0) {
+    const next = await PDFill.edit(pages, formFields, fill, start);
+    if (!next) return;
+    fill = next;
+    staleResults();
+    render();
   }
 
   function movePage(k, delta) {
@@ -266,6 +327,16 @@ window.PDTools = (() => {
     if (signed && PDSign.image()) {
       thumbBox.append(el("img", { class: "pg-sig", src: PDSign.image(), alt: "",
         style: `left:${sign.x * 100}%;top:${sign.y * 100}%;width:${sign.w * 100}%` }));
+    }
+    if (tool.pages === "fill") {
+      const touched = fill && (fill.items.some((it) => it.page === pg.i) ||
+        formFields.some((f) => f.page === pg.i && fill.fields[f.name]));
+      return el("div", { class: "page-card" + (touched ? " signed" : "") },
+        el("button", { type: "button", class: "page-thumb", "aria-label": tx("Заполнить страницу {0}", k + 1),
+          onclick: () => openFill(pg.i) },
+          thumbBox,
+          el("span", { class: "page-num" }, String(k + 1)),
+          el("span", { class: "page-status" }, touched ? tx("✏️ Изменить") : tx("✏️ Заполнить"))));
     }
     if (tool.pages === "sign") {
       return el("div", { class: "page-card" + (signed ? " signed" : "") },
@@ -405,7 +476,7 @@ window.PDTools = (() => {
         el("div", { class: "tf-name" }, file.file.name),
         el("div", { class: "tf-size" }, pagesLoading ? tx("Загружаю страницы…") : tx("Страниц: {0}", pages.length))),
       el("div", { class: "tf-ctrl" }, el("button", { type: "button", class: "del", "aria-label": tx("Убрать"),
-        onclick: () => { items = []; pages = []; sign = null; staleResults(); render(); } }, "✕"))) : null;
+        onclick: () => { items = []; pages = []; sign = null; fill = null; formFields = []; staleResults(); render(); } }, "✕"))) : null;
     const grid = el("div", { class: "tool-files pages" }, ...pages.map((pg, k) => pdfPageCard(pg, k)));
     list.replaceChildren(...[head, pages.length ? grid : null].filter(Boolean));
     if (!file) list.append(el("div", { class: "tf-empty" }, tx("Файл ещё не выбран")));
@@ -413,8 +484,14 @@ window.PDTools = (() => {
     if (tool.pages === "sign" && pages.length && !sign) {
       list.append(el("div", { class: "tf-empty" }, tx("Нажми на страницу, где нужна подпись")));
     }
+    if (tool.pages === "fill" && pages.length) {
+      const text = PDFill.summary(fill);
+      list.append(el("p", { class: "fl-summary" }, text ? tx("Добавлено: {0}", text)
+        : formFields.length ? tx("В документе есть поля формы ({0}) — нажми на страницу, чтобы заполнить", formFields.length)
+          : tx("Нажми на страницу, чтобы вписать текст, поставить галочки и подпись")));
+    }
     const run = $("toolRun");
-    const ready = tool.pages === "sign" ? !!sign : pages.length > 0;
+    const ready = tool.pages === "sign" ? !!sign : tool.pages === "fill" ? !!PDFill.summary(fill) : pages.length > 0;
     run.disabled = busy || pagesLoading || !ready;
     run.textContent = busy ? tx("Обрабатываю…") : actionFor();
   }
@@ -484,6 +561,11 @@ window.PDTools = (() => {
     for (const [key, value] of Object.entries(optVals)) fd.append(key, value);
     if (tool.field) fd.append(tool.field.key, fieldVal);
     if (tool.pages === "edit") fd.append("pages", JSON.stringify(pages.map((pg) => ({ i: pg.i, rot: pg.rot }))));
+    if (tool.pages === "fill") {
+      if (!fill) return;
+      if (fill.items.some((it) => it.kind === "sign")) fd.append("files", await PDSign.blob(), "signature.png");
+      fd.append("fill", JSON.stringify(fill));
+    }
     if (tool.pages === "sign") {
       if (!sign) return;
       fd.append("files", await PDSign.blob(), "signature.png");
@@ -495,16 +577,16 @@ window.PDTools = (() => {
     staleResults();
     render();
     const bar = $("toolProgress");
-    const fill = bar.firstElementChild;
+    const progress = bar.firstElementChild;
     bar.hidden = false;
     bar.classList.remove("working");
-    fill.style.width = "0%";
+    progress.style.width = "0%";
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/tools/${opFor()}`);
     xhr.setRequestHeader("X-PD-Role", ROLE);
     xhr.upload.onprogress = (e) => {
       if (!e.lengthComputable) return;
-      fill.style.width = Math.round((e.loaded / e.total) * 100) + "%";
+      progress.style.width = Math.round((e.loaded / e.total) * 100) + "%";
       if (e.loaded === e.total) { bar.classList.add("working"); $("toolRun").textContent = tx("Конвертирую…"); }
     };
     const done = () => { busy = false; bar.hidden = true; render(); };
@@ -536,7 +618,11 @@ window.PDTools = (() => {
           el("div", { class: "tf-size" }, fmtSize(r.size))),
         el("div", { class: "tr-links" },
           r.viewable ? el("a", { href: r.url, target: "_blank", rel: "noopener" }, tx("Открыть")) : null,
-          el("a", { href: r.download_url, download: r.name }, tx("Скачать"))))));
+          el("a", { href: r.download_url, download: r.name }, tx("Скачать")),
+          // Готовый скан/PDF можно сразу заполнить и подписать
+          r.mime === "application/pdf" && tool.id !== "sign"
+            ? el("button", { type: "button", class: "linklike", onclick: () => fillResult(r) }, tx("✍️ Заполнить"))
+            : null))));
     $("toolShareAll").hidden = !canShareFiles;
     $("toolShareAll").textContent = results.length > 1 ? tx("📤 Поделиться ({0})", results.length) : tx("📤 Поделиться");
     let note = tx("Файлы хранятся на сервере {0} минут, потом удаляются.", ttl);
@@ -550,6 +636,18 @@ window.PDTools = (() => {
     $("toolNote").textContent = note;
     $("toolResults").hidden = false;
     requestAnimationFrame(() => $("toolResults").scrollIntoView({ behavior: "smooth", block: "start" }));
+  }
+
+  async function fillResult(r) {
+    try {
+      const blob = await (await fetch(r.url, { credentials: "same-origin" })).blob();
+      const file = new File([blob], r.name, { type: "application/pdf" });
+      if (window.PDNav && PDNav.openTool) PDNav.openTool("sign");
+      else open("sign");
+      addFiles([file]);
+    } catch {
+      toast(tx("Нет связи с сервером"), true);
+    }
   }
 
   // ---------- «На компьютер»
@@ -636,5 +734,12 @@ window.PDTools = (() => {
   $("toolShareAll").addEventListener("click", () => shareFiles(results));
   $("toolSendPc").addEventListener("click", sendToPc);
 
-  return { renderHome, open, has: (id) => TOOLS.some((t) => t.id === id && !hiddenFor(t)) };
+  // add — добавить файлы в открытый инструмент (например, пришедшие через «Поделиться»)
+  return { renderHome, open, add: (files) => addFiles(files),
+    meta: (id) => { const t = TOOLS.find((x) => x.id === id); return t ? { icon: t.icon, title: t.title, sub: t.sub } : null; },
+    accepts: (id, files) => {
+    const t = TOOLS.find((x) => x.id === id);
+    return !!t && !t.render && files.every((f) => t.accept.split(",").some((a) => a.startsWith(".")
+      ? f.name.toLowerCase().endsWith(a) : a.endsWith("/*") ? f.type.startsWith(a.slice(0, -1)) : f.type === a));
+  }, has: (id) => TOOLS.some((t) => t.id === id && !hiddenFor(t)) };
 })();

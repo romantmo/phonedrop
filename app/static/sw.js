@@ -1,7 +1,8 @@
 // Service worker PhoneDrop.
 // 1) Нужен, чтобы телефон считал сайт устанавливаемым приложением.
 // 2) Показывает push-уведомления, когда приложение закрыто.
-// Ничего не кэширует — данные всегда идут напрямую на сервер.
+// 3) Принимает «Поделиться» из других приложений и даёт выбрать, куда отправить.
+// Страницы и данные не кэширует — они всегда идут напрямую с сервера.
 
 // Safari (iPhone, iPad, Mac): там push обязан всегда показывать уведомление.
 const APPLE = /AppleWebKit/.test(self.navigator.userAgent) && !/Chrome|Chromium|CriOS|Android|Edg/.test(self.navigator.userAgent);
@@ -9,8 +10,38 @@ const APPLE = /AppleWebKit/.test(self.navigator.userAgent) && !/Chrome|Chromium|
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
+// «Поделиться» из другого приложения (Android): файлы и текст кладём во временный «ящик» на телефоне
+// и открываем выбор — в какой чат или инструмент их отправить. На сервер ничего не уходит, пока не выбрал.
+const SHARE_BOX = "pd-share-inbox";
+
+async function acceptShare(request) {
+  try {
+    const form = await request.formData();
+    const files = form.getAll("files").filter((f) => f && typeof f === "object" && f.size > 0);
+    const text = ["title", "text", "url"].map((k) => form.get(k)).filter((v) => typeof v === "string" && v.trim())
+      .map((v) => v.trim()).filter((v, i, all) => all.indexOf(v) === i).join("\n");
+    await caches.delete(SHARE_BOX);
+    const box = await caches.open(SHARE_BOX);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      await box.put(`/__share/${i}`, new Response(f, { headers: {
+        "Content-Type": f.type || "application/octet-stream", "X-Name": encodeURIComponent(f.name || "file") } }));
+    }
+    await box.put("/__share/meta", new Response(JSON.stringify({ text, count: files.length, at: Date.now() }),
+      { headers: { "Content-Type": "application/json" } }));
+    return Response.redirect("/chat?share=pick", 303);
+  } catch {
+    return Response.redirect("/chat?share=error", 303);
+  }
+}
+
 self.addEventListener("fetch", (event) => {
-  // POST (отправка файлов, «Поделиться») не трогаем — браузер обработает сам.
+  const url = new URL(event.request.url);
+  if (event.request.method === "POST" && url.pathname === "/share" && url.origin === self.location.origin) {
+    event.respondWith(acceptShare(event.request));
+    return;
+  }
+  // Остальные POST (отправка файлов) не трогаем — браузер обработает сам.
   if (event.request.method !== "GET" || event.request.mode !== "navigate") return;
   event.respondWith(
     fetch(event.request).catch(

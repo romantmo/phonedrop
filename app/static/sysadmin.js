@@ -843,6 +843,78 @@ window.PDSysTools = (() => {
       btn, pick), out);
   }
 
+  // ================================================================ проверка звонков (v2.6)
+  // Внутри страницы соединяются два «телефона»: первый говорит ТОЛЬКО через наш TURN-сервер,
+  // второй — как обычно. Дошло сообщение туда и обратно — путь через TURN работает целиком:
+  // порт 3478, временный пароль и порты пересылки 49160–49200 в файрволе.
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function gatherAll(pc, ms) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return Promise.race([sleep(ms), new Promise((resolve) => pc.addEventListener("icegatheringstatechange",
+      () => { if (pc.iceGatheringState === "complete") resolve(); }))]);
+  }
+
+  async function turnLoop(servers, transport) {
+    const turn = servers.filter((s) => [].concat(s.urls).some((u) => u.startsWith("turn:"))).map((s) => ({
+      urls: [].concat(s.urls).filter((u) => u.endsWith("transport=" + transport)),
+      username: s.username, credential: s.credential }));
+    const stun = servers.filter((s) => [].concat(s.urls).every((u) => u.startsWith("stun:")));
+    const a = new RTCPeerConnection({ iceServers: turn, iceTransportPolicy: "relay" });
+    const b = new RTCPeerConnection({ iceServers: stun });
+    try {
+      const channel = a.createDataChannel("test");
+      const opened = new Promise((resolve) => { channel.onopen = () => resolve(true); });
+      b.ondatachannel = (e) => { e.channel.onmessage = (m) => e.channel.send(m.data); };
+      const t0 = performance.now();
+      await a.setLocalDescription(await a.createOffer());
+      await gatherAll(a, 8000);
+      if (!/ typ relay/.test(a.localDescription.sdp)) return { relay: false };
+      const relayMs = Math.round(performance.now() - t0);
+      await b.setRemoteDescription(a.localDescription);
+      await b.setLocalDescription(await b.createAnswer());
+      await gatherAll(b, 3000);
+      await a.setRemoteDescription(b.localDescription);
+      if (!(await Promise.race([opened, sleep(10000).then(() => false)]))) return { relay: true, relayMs, ok: false };
+      const t1 = performance.now();
+      const pong = new Promise((resolve) => { channel.onmessage = () => resolve(true); });
+      channel.send("ping");
+      const ok = await Promise.race([pong, sleep(5000).then(() => false)]);
+      return { relay: true, relayMs, ok, rtt: Math.round(performance.now() - t1) };
+    } finally {
+      a.close();
+      b.close();
+    }
+  }
+
+  function loopCheck(r, name) {
+    if (r.ok) return { status: "ok", text: tx("{0}: звонок через сервер проходит, задержка {1} мс", name, r.rtt) };
+    if (r.relay) return { status: "bad", text: tx("{0}: TURN-сервер отвечает, но звук через него не проходит — закрыты порты пересылки (49160–49200 UDP)", name) };
+    return { status: "bad", text: tx("{0}: TURN-сервер недоступен из этой сети (порт 3478)", name) };
+  }
+
+  function renderCallTest(box) {
+    form(box, {
+      fields: [],
+      button: tx("Проверить звонки"),
+      run: async () => {
+        if (!window.RTCPeerConnection) throw new Error(tx("Этот браузер не умеет звонить. Обнови его или открой в Chrome / Safari"));
+        const servers = (await api(ROLE, "/api/calls/ice")).ice_servers || [];
+        if (!servers.some((s) => [].concat(s.urls).some((u) => u.startsWith("turn:")))) {
+          return checks([{ status: "bad", text: tx("На сервере не настроен TURN — звонки пойдут только напрямую") }]);
+        }
+        const [udp, tcp] = await Promise.all([turnLoop(servers, "udp"), turnLoop(servers, "tcp")]);
+        const list = [loopCheck(udp, "UDP"), loopCheck(tcp, "TCP")];
+        list.unshift(udp.ok || tcp.ok
+          ? { status: "ok", text: tx("С этого устройства и через этот интернет звонки должны соединяться") }
+          : { status: "bad", text: tx("Через этот интернет звонок не соединится. Попробуй другую сеть (Wi-Fi ↔ мобильный)") });
+        if (!udp.ok && tcp.ok) list.push({ status: "info", text: tx("Сеть пропускает только TCP — звонок будет, но звук может немного запаздывать") });
+        return checks(list);
+      },
+    });
+    box.append(el("p", { class: "tool-note" }, tx("Проверка соединяется сама с собой через наш TURN-сервер — так же, как идёт звонок, когда напрямую телефоны не видят друг друга. Проверь и на Wi-Fi, и на мобильном интернете: они ведут себя по-разному.")));
+  }
+
   // ================================================================ список
   const TOOLS = [
     { id: "dns", icon: "🌐", title: tx("DNS и почта домена"), sub: "MX · SPF · DKIM · DMARC",
@@ -863,6 +935,9 @@ window.PDSysTools = (() => {
     { id: "mail", icon: "🛡", title: tx("Проверка письма"), sub: tx("Вложения, ссылки, антивирус"),
       hint: tx("Загрузи подозрительное письмо: антивирус проверит вложения, а ссылки и заголовки — на признаки фишинга."),
       render: renderMail },
+    { id: "calltest", icon: "📞", title: tx("Проверка звонков"), sub: tx("Пройдёт ли звонок через этот интернет"),
+      hint: tx("Проверяет, работает ли наш сервер для звонков (TURN) из сети, где ты сейчас: Wi-Fi, мобильный интернет, офис."),
+      render: renderCallTest },
     { id: "speed", icon: "⚡", title: tx("Скорость интернета"), sub: tx("Загрузка, отдача, пинг"),
       hint: tx("Замер скорости интернета на этом устройстве."),
       render: renderSpeed },

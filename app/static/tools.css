@@ -440,3 +440,59 @@
 .sys-att-head span { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .sys-att .sys-copy { font-size: 11px; }
 .sys-link { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+
+/* ---------- v2.6: «Заполнить и подписать» */
+.fl-ov { position: fixed; inset: 0; z-index: 82; display: flex; flex-direction: column; background: var(--wall, #1b2130); }
+.fl-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: calc(env(safe-area-inset-top) + 8px) 12px 8px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.fl-head b { font-size: 16px; text-align: center; flex: 1; }
+.fl-body { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.fl-num { color: var(--muted); font-size: 13px; align-self: center; margin-top: 6px; }
+.fl-page { position: relative; width: min(100%, 900px); line-height: 0; background: #fff; box-shadow: 0 2px 12px rgba(0, 0, 0, .25); user-select: none; }
+.fl-page > img { width: 100%; height: auto; display: block; pointer-events: none; }
+.fl-body.placing .fl-page { cursor: crosshair; outline: 2px dashed var(--accent); outline-offset: 3px; }
+.fl-layer { position: absolute; inset: 0; container-type: size; }
+.fl-item {
+  position: absolute; white-space: pre; color: #111840; font-family: "DejaVu Sans", Verdana, Arial, sans-serif;
+  cursor: grab; touch-action: none; padding: 0; margin: 0;
+}
+.fl-item.sel { outline: 2px dashed var(--accent); outline-offset: 2px; background: rgba(120, 160, 255, .12); }
+.fl-sign { height: auto; }
+.fl-field {
+  position: absolute; box-sizing: border-box; margin: 0; padding: 0 .25em; border: 1px solid rgba(60, 110, 255, .55);
+  background: rgba(120, 160, 255, .13); color: #111840; font-family: "DejaVu Sans", Verdana, Arial, sans-serif;
+  line-height: 1.1; border-radius: 2px; resize: none;
+}
+.fl-field:focus { outline: 2px solid var(--accent); background: rgba(255, 255, 255, .9); }
+.fl-box { display: grid; place-items: center; cursor: pointer; padding: 0; font-weight: 700; }
+.fl-menu {
+  position: absolute; transform: translateY(calc(-100% - 6px)); display: flex; gap: 4px; z-index: 2;
+  padding: 4px; border-radius: 12px; background: var(--panel); box-shadow: 0 4px 14px rgba(0, 0, 0, .3); line-height: 1;
+}
+.fl-menu button { border: 0; border-radius: 9px; padding: 8px 10px; background: var(--panel-2); color: var(--ink); font: inherit; font-size: 15px; cursor: pointer; }
+.fl-foot { padding: 8px 10px calc(env(safe-area-inset-bottom) + 10px); background: var(--panel); border-top: 1px solid var(--line); }
+.fl-hint { text-align: center; color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+.fl-tools { display: flex; gap: 6px; overflow-x: auto; }
+.fl-tool {
+  flex: 1 0 auto; padding: 12px 10px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--panel-2); color: var(--ink); font: inherit; font-size: 15px; cursor: pointer; white-space: nowrap;
+}
+.fl-tool.on { background: var(--accent); color: #fff; border-color: transparent; }
+.fl-textarea { min-height: 90px; resize: vertical; }
+.fl-summary { color: var(--muted); font-size: 14px; text-align: center; margin: 4px 0 0; }
+.tr-links .linklike { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
+
+/* ---------- v2.6: «Куда отправить?» (Поделиться из другого приложения) */
+.share-sheet { max-height: 85vh; display: flex; flex-direction: column; }
+.share-sheet .sh-what { margin: 0 4px 6px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.share-sheet .sh-list { overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.share-sheet .sh-title { margin: 12px 4px 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
+.share-sheet .sh-row { display: flex; align-items: center; justify-content: flex-start; gap: 12px; text-align: start; }
+.sh-icon {
+  flex: 0 0 38px; height: 38px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--panel-2); font-size: 18px; font-weight: 700;
+}
+.sh-text { display: flex; flex-direction: column; min-width: 0; }
+.sh-text small { color: var(--muted); font-size: 12px; font-weight: 400; }
